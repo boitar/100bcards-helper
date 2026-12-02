@@ -30,7 +30,7 @@
 ## 安装方式
 
 1. 在浏览器中安装用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)、[Violentmonkey](https://violentmonkey.github.io/) 或 Safari Userscripts）。
-2. 从 Greasy Fork 或直接点击本仓库中的 [`100bcards-auto-claim.user.js`](https://raw.githubusercontent.com/boitar/100bcards-helper/main/100bcards-auto-claim.user.js) 安装脚本。
+2. 前往 [Greasy Fork 脚本页](https://greasyfork.org/zh-CN/scripts/608634) 一键安装（推荐，支持自动更新），或直接点击本仓库中的 [`100bcards-auto-claim.user.js`](https://raw.githubusercontent.com/boitar/100bcards-helper/main/100bcards-auto-claim.user.js) 安装。
 3. 打开 [https://100bcards.com/](https://100bcards.com/) 即可在页面右下角看到「卡包助手」悬浮面板（支持折叠）。
 
 ## 更新日志
