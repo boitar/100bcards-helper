@@ -2,7 +2,7 @@
 // @name         1000亿分之一 - 卡包助手（自动领包/开包/倍速/通知/统计/存档迁移）
 // @name:en      100B Cards Helper (Auto Claim/Open, 1x-8x Speed, Pull Alerts, Luck Stats & Save Migration)
 // @namespace    https://github.com/boitar/100bcards-helper
-// @version      1.1
+// @version      1.2
 // @description  独立控制自动领包与自动开包，支持 1x-8x 开包倍速与 SSR/UR 出货桌面通知，精确统计各稀有度概率与欧非评分，记录高稀抽出明细，并支持跨设备存档导出与安全导入迁移。
 // @description:en Independent auto-claim and auto-open toggles, 1x-8x pack opening speedup, SSR/UR desktop notifications, calibrated 0-100 luck index, high-rarity pull ledger, and safe cross-browser save migration for 100bcards.com.
 // @author       m1yuu
@@ -20,7 +20,8 @@
   // ============================================================================
   // 1. Constants & Storage Keys
   // ============================================================================
-  const SCRIPT_VERSION = '1.1';
+  const SCRIPT_VERSION = '1.2';
+  const BASIC_PACK_KEY = 'base:1';
   const GAME_SAVE_KEY = 'human-archive-pixel-2';
   const GAME_LANG_KEY = 'archive-lang';
 
@@ -88,12 +89,45 @@
 
   const RARITY_KEYS = ['N', 'R', 'SR', 'SSR', 'UR'];
   const RARITY_LABELS = ['常见', '稀有', '超稀有', '极稀有', '至臻'];
-  const TIER_EXP = [1, 2, 5, 10, 50];
-  const EXP_TO_TIER = Object.freeze({ 1: 0, 2: 1, 5: 2, 10: 3, 50: 4 });
+  const DEFAULT_TIER_EXP = Object.freeze([1, 2, 4, 8, 16]);
+  const LEGACY_EXP_TO_TIER = Object.freeze({ 1: 0, 2: 1, 5: 2, 10: 3, 50: 4 });
+  let cachedTierExp = null;
+  let cachedExpToTier = null;
 
-  const GOLD_MILESTONES = [
-    10, 20, 40, 60, 80, 100, 130, 160, 190, 220, 250, 300, 350, 400, 450, 500,
-  ];
+  function buildExpToTierMap(expArr) {
+    const map = Object.create(null);
+    for (let i = 0; i < expArr.length; i += 1) {
+      map[expArr[i]] = i;
+    }
+    return map;
+  }
+
+  const DEFAULT_EXP_TO_TIER = buildExpToTierMap(DEFAULT_TIER_EXP);
+
+  function getTierExpConfig() {
+    if (cachedTierExp && cachedExpToTier) {
+      return { exp: cachedTierExp, toTier: cachedExpToTier, detected: true };
+    }
+    if (typeof document !== 'undefined' && document.scripts) {
+      const scripts = [...document.scripts];
+      for (let i = 0; i < scripts.length; i += 1) {
+        const src = scripts[i].textContent || '';
+        if (!src || !src.includes('LEVEL_CHARGE')) continue;
+        const m = src.match(
+          /\bLEVEL_CHARGE\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]/
+        );
+        if (m) {
+          const parsed = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])];
+          if (parsed.every(n => Number.isSafeInteger(n) && n > 0)) {
+            cachedTierExp = parsed;
+            cachedExpToTier = buildExpToTierMap(parsed);
+            return { exp: cachedTierExp, toTier: cachedExpToTier, detected: true };
+          }
+        }
+      }
+    }
+    return { exp: DEFAULT_TIER_EXP, toTier: DEFAULT_EXP_TO_TIER, detected: false };
+  }
 
   // Exact luck evaluation constants
   const LUCK_ALPHA = 1.35;
@@ -402,15 +436,20 @@
       }
     }
 
-    // 4. First-UR pity (non-famous, non-past, lv >= 100 && urPity > 0)
+    // 4. First-UR pity (non-famous, non-past, urPityLv >= 100 && urPity > 0)
+    const urPityLv = Math.max(1, Math.floor(Number(ctx.urPityLv ?? lv) || 1));
     const urPity = Number(ctx.urPity) || 0;
-    if (packKind !== 'past' && lv >= 100 && urPity > 0) {
-      const scale = Math.max(0, 1 - urPity / 500);
-      p[0] *= scale;
-      p[1] *= scale;
-      p[2] *= scale;
-      p[3] *= scale;
-      p[4] = Math.max(0, 1 - (p[0] + p[1] + p[2] + p[3]));
+    if (packKind !== 'past' && urPityLv >= 100 && urPity > 0) {
+      const other = p[0] + p[1] + p[2] + p[3];
+      if (other > 0) {
+        const move = Math.min(other, urPity / 500);
+        const scale = (other - move) / other;
+        p[0] *= scale;
+        p[1] *= scale;
+        p[2] *= scale;
+        p[3] *= scale;
+        p[4] += move;
+      }
     }
 
     return normalizeWeights(p);
@@ -1004,6 +1043,155 @@
         // Ignore if Element.prototype is frozen
       }
     }
+
+    // Layer 3b: Scoped Web Audio timing hook so official base-batch cue.finished scales at 2x/4x/8x
+    // Active ONLY when speedRate > 1; complete passthrough at 1x.
+    try {
+      const audioParamCtx = new WeakMap();
+      const audioParamLastTime = new WeakMap();
+      const audioSourceStartTime = new WeakMap();
+
+      const scaleAudioTime = (ctx, t) => {
+        if (!ctx || typeof ctx.currentTime !== 'number' || !Number.isFinite(t)) return t;
+        const now = ctx.currentTime;
+        return t > now ? now + (t - now) / speedRate : t;
+      };
+
+      const BaseCtx =
+        typeof window.BaseAudioContext === 'function'
+          ? window.BaseAudioContext
+          : typeof window.AudioContext === 'function'
+            ? window.AudioContext
+            : typeof window.webkitAudioContext === 'function'
+              ? window.webkitAudioContext
+              : null;
+
+      if (BaseCtx && BaseCtx.prototype) {
+        const ctxProto = BaseCtx.prototype;
+        const wrapFactory = (methodName, paramProp) => {
+          const orig = ctxProto[methodName];
+          if (typeof orig !== 'function') return;
+          ctxProto[methodName] = function wrappedAudioFactory(...args) {
+            const node = orig.apply(this, args);
+            try {
+              if (node && node[paramProp]) {
+                audioParamCtx.set(node[paramProp], this);
+              }
+            } catch {
+              // Ignore tracking failure
+            }
+            return node;
+          };
+        };
+        wrapFactory('createGain', 'gain');
+        wrapFactory('createBiquadFilter', 'frequency');
+        wrapFactory('createOscillator', 'frequency');
+      }
+
+      if (typeof window.AudioParam === 'function' && window.AudioParam.prototype) {
+        const paramProto = window.AudioParam.prototype;
+        const wrapParamTime = methodName => {
+          const orig = paramProto[methodName];
+          if (typeof orig !== 'function') return;
+          paramProto[methodName] = function wrappedAudioParam(value, time) {
+            if (speedRate <= 1) {
+              return orig.call(this, value, time);
+            }
+            try {
+              const ctx = audioParamCtx.get(this);
+              if (ctx && Number.isFinite(time)) {
+                let scaled = scaleAudioTime(ctx, time);
+                const prev = audioParamLastTime.get(this);
+                if (typeof prev === 'number' && scaled < prev) {
+                  scaled = prev;
+                }
+                audioParamLastTime.set(this, scaled);
+                return orig.call(this, value, scaled);
+              }
+            } catch {
+              // Fallback to unscaled native call
+            }
+            return orig.call(this, value, time);
+          };
+        };
+        wrapParamTime('setValueAtTime');
+        wrapParamTime('linearRampToValueAtTime');
+        wrapParamTime('exponentialRampToValueAtTime');
+      }
+
+      const SchedProto =
+        typeof window.AudioScheduledSourceNode === 'function' &&
+        window.AudioScheduledSourceNode.prototype
+          ? window.AudioScheduledSourceNode.prototype
+          : null;
+
+      const patchSourceProto = proto => {
+        if (!proto) return;
+        if (typeof proto.start === 'function') {
+          const origStart = proto.start;
+          proto.start = function wrappedAudioStart(when, offset, duration) {
+            if (speedRate <= 1) {
+              return origStart.apply(this, arguments);
+            }
+            try {
+              const ctx = this && this.context;
+              if (ctx && typeof ctx.currentTime === 'number') {
+                const args = [...arguments];
+                const rawWhen = args.length >= 1 && Number.isFinite(args[0]) ? args[0] : ctx.currentTime;
+                const scaledWhen = scaleAudioTime(ctx, rawWhen);
+                if (args.length >= 1 && Number.isFinite(args[0])) {
+                  args[0] = scaledWhen;
+                }
+                if (args.length >= 3 && Number.isFinite(args[2]) && args[2] > 0) {
+                  args[2] = Math.max(0.012, args[2] / speedRate);
+                }
+                audioSourceStartTime.set(this, scaledWhen);
+                return origStart.apply(this, args);
+              }
+            } catch {
+              // Fallback to unscaled native call
+            }
+            return origStart.apply(this, arguments);
+          };
+        }
+        if (typeof proto.stop === 'function') {
+          const origStop = proto.stop;
+          proto.stop = function wrappedAudioStop(when) {
+            if (speedRate <= 1) {
+              return origStop.apply(this, arguments);
+            }
+            try {
+              const ctx = this && this.context;
+              if (ctx && typeof ctx.currentTime === 'number' && arguments.length >= 1 && Number.isFinite(when)) {
+                const startT = audioSourceStartTime.get(this);
+                const minStop = Math.max(
+                  ctx.currentTime + 0.008,
+                  (typeof startT === 'number' ? startT : ctx.currentTime) + 0.012
+                );
+                const scaledWhen = Math.max(minStop, scaleAudioTime(ctx, when));
+                return origStop.call(this, scaledWhen);
+              }
+            } catch {
+              // Fallback to unscaled native call
+            }
+            return origStop.apply(this, arguments);
+          };
+        }
+      };
+
+      if (SchedProto) {
+        patchSourceProto(SchedProto);
+      } else {
+        if (typeof window.OscillatorNode === 'function') {
+          patchSourceProto(window.OscillatorNode.prototype);
+        }
+        if (typeof window.AudioBufferSourceNode === 'function') {
+          patchSourceProto(window.AudioBufferSourceNode.prototype);
+        }
+      }
+    } catch {
+      // Never break environments without Web Audio
+    }
   }
 
   // Install speedup hooks & CSS vars immediately at document-start!
@@ -1358,26 +1546,42 @@
     const nextLv = Math.max(1, Number(nextSave.level && nextSave.level.lv) || 1);
     const nextCh = Math.max(0, Number(nextSave.level && nextSave.level.charge) || 0);
 
+    const tierExpCfg = getTierExpConfig();
+    const tierExp = tierExpCfg.exp;
     const totalExp = (nextLv - prevLv) * 10 + (nextCh - prevCh);
     let restExp = 0;
     for (let i = 0; i < rest.length; i += 1) {
       const t = Number(rest[i] && rest[i].tier);
       if (Number.isInteger(t) && t >= 0 && t <= 4) {
-        restExp += TIER_EXP[t];
+        restExp += tierExp[t];
       }
     }
     const firstExp = totalExp - restExp;
-    let firstTier = Object.prototype.hasOwnProperty.call(EXP_TO_TIER, firstExp)
-      ? EXP_TO_TIER[firstExp]
+    let firstTier = Object.prototype.hasOwnProperty.call(tierExpCfg.toTier, firstExp)
+      ? tierExpCfg.toTier[firstExp]
       : null;
+    if (
+      firstTier === null &&
+      !tierExpCfg.detected &&
+      Object.prototype.hasOwnProperty.call(LEGACY_EXP_TO_TIER, firstExp)
+    ) {
+      firstTier = LEGACY_EXP_TO_TIER[firstExp];
+    }
 
     // Fallback 1: check level.tints array
     if (firstTier === null && nextSave.level && Array.isArray(nextSave.level.tints)) {
-      const idx = nextCh - 1 - rest.length;
-      if (idx >= 0 && idx < nextSave.level.tints.length) {
-        const tintTier = Number(nextSave.level.tints[idx]);
+      if (rest.length === 0 && nextSave.level.tints.length > 0) {
+        const tintTier = Number(nextSave.level.tints[nextSave.level.tints.length - 1]);
         if (Number.isInteger(tintTier) && tintTier >= 0 && tintTier <= 4) {
           firstTier = tintTier;
+        }
+      } else {
+        const idx = nextCh - 1 - rest.length;
+        if (idx >= 0 && idx < nextSave.level.tints.length) {
+          const tintTier = Number(nextSave.level.tints[idx]);
+          if (Number.isInteger(tintTier) && tintTier >= 0 && tintTier <= 4) {
+            firstTier = tintTier;
+          }
         }
       }
     }
@@ -1408,6 +1612,8 @@
     let curPitySROff = Boolean(prevSave.pitySR && prevSave.pitySR.off);
     const curPitySRBoost = Number(prevSave.pitySR && prevSave.pitySR.boost) || 0;
     let curUrPity = Number.isFinite(Number(prevSave.urPity)) ? Number(prevSave.urPity) : 0;
+    let curPityLv = prevLv;
+    let curPityCharge = prevCh;
 
     const nameOverrides = isPlainObject(nextSave.nameOverrides) ? nextSave.nameOverrides : null;
     const packName = getPackName(packKind);
@@ -1419,6 +1625,7 @@
       const probs = computeCardExpectedProbs({
         packKind,
         lv: prevLv,
+        urPityLv: curPityLv,
         cardIndex: j,
         prevDraws,
         prevKeysLen,
@@ -1489,21 +1696,29 @@
         addedHigh = true;
       }
 
-      // Advance per-card pity state inside multi-card packs
+      // Advance per-card pity & progress level inside multi-card packs (matches advancePackPity)
       if (card.tier >= 1) curPityOff = true;
       if (card.tier >= 2) curPitySROff = true;
       if (!FAMOUS_PROBS[packKind] && packKind !== 'past') {
         if (card.tier === 4) {
           curUrPity = -1;
-        } else if (prevLv >= 100 && curUrPity >= 0) {
+        } else if (curPityLv >= 100 && curUrPity >= 0) {
           curUrPity = Math.min(500, curUrPity + 1);
         }
       }
+      const nextCharge = curPityCharge + (tierExp[card.tier] || 0);
+      curPityLv += Math.floor(nextCharge / 10);
+      curPityCharge = nextCharge % 10;
     }
 
     stats.totalPacks += 1;
     stats.updatedAt = nowTs;
     saveStats();
+
+    // Keep active single/batch opening watchdog fresh on every card drawn
+    if (openPhase === 'opening' || openPhase === 'batch-opening') {
+      openActionAt = nowTs;
+    }
 
     if (domBooted) {
       updateWidgetUI();
@@ -2143,11 +2358,10 @@
   }
 
   function nextGoldLevel(claimedLevel) {
-    const cur = Number.isFinite(Number(claimedLevel)) ? Math.floor(Number(claimedLevel)) : 0;
-    for (let i = 0; i < GOLD_MILESTONES.length; i += 1) {
-      if (GOLD_MILESTONES[i] > cur) return GOLD_MILESTONES[i];
-    }
-    return Math.floor(cur / 100) * 100 + 100;
+    const cur = Number.isFinite(Number(claimedLevel)) && Number(claimedLevel) > 0
+      ? Math.floor(Number(claimedLevel))
+      : 0;
+    return (Math.floor(cur / 10) + 1) * 10;
   }
 
   function hasMarketClaimable(save, now, marketBtn) {
@@ -2276,14 +2490,19 @@
   }
 
   function tickActiveOpening(now, screen) {
-    if (!autoOpenEnabled || openPhase !== 'opening') return false;
+    if (!autoOpenEnabled || (openPhase !== 'opening' && openPhase !== 'batch-opening')) return false;
+    const isBatch = openPhase === 'batch-opening';
     const openWaitMs = scaledMs(OPEN_WAIT_MS, 120);
     const openTimeoutMs = scaledMs(OPEN_TIMEOUT_MS, 8000);
+    const batchWatchdogMs = Math.max(openTimeoutMs, 15000);
 
     if (screen === 'home') {
       const pouch = document.getElementById('pouch');
-      if (pouch && pouch.getAttribute('aria-busy') === 'true') {
-        if (now - openActionAt > openTimeoutMs) {
+      const baseBatchBtn = isBatch ? document.getElementById('baseBatchButton') : null;
+      const pouchBusy = Boolean(pouch && pouch.getAttribute('aria-busy') === 'true');
+      const batchBtnBusy = Boolean(baseBatchBtn && baseBatchBtn.disabled);
+      if (pouchBusy || batchBtnBusy) {
+        if (now - openActionAt > (isBatch ? batchWatchdogMs : openTimeoutMs)) {
           openPhase = '';
           return false;
         }
@@ -2300,24 +2519,43 @@
       const cardStage = document.getElementById('cardStage');
       const advancing = Boolean(cardStage && cardStage.classList.contains('advancing'));
       const againButton = document.getElementById('againButton');
+      const againVisible = visible(againButton);
+
+      // During official base-pack batch opening, .cta-row (#againButton) stays hidden until the final card
+      if (isBatch && !againVisible) {
+        if (now - openActionAt > batchWatchdogMs) {
+          openPhase = '';
+          return false;
+        }
+        const left = Number(lastSave && lastSave.packs && lastSave.packs[BASIC_PACK_KEY]) || 0;
+        setStatus(left > 0 ? `基础包连抽中（剩余 ${left} 包）` : '基础包连抽收尾中');
+        return true;
+      }
+
+      const clickWaitMs = isBatch ? scaledMs(450, 80) : openWaitMs;
       if (
         !advancing &&
-        visible(againButton) &&
+        againVisible &&
         !againButton.disabled &&
         !againButton.closest('.waiting') &&
-        now - openActionAt >= openWaitMs
+        now - openActionAt >= clickWaitMs
       ) {
         againButton.click();
         openActionAt = now;
-        setStatus('正在推进开包结果');
-      } else if (now - openActionAt > openTimeoutMs) {
+        if (isBatch) {
+          openPhase = 'opening';
+          setStatus('基础包连抽完成，正在返回主页');
+        } else {
+          setStatus('正在推进开包结果');
+        }
+      } else if (now - openActionAt > (isBatch ? batchWatchdogMs : openTimeoutMs)) {
         openPhase = '';
         return false;
       }
       return true;
     }
 
-    if (now - openActionAt > openTimeoutMs) {
+    if (now - openActionAt > (isBatch ? batchWatchdogMs : openTimeoutMs)) {
       openPhase = '';
       return false;
     }
@@ -2369,7 +2607,22 @@
     }
 
     const pouch = document.getElementById('pouch');
-    if (!visible(pouch) || pouch.getAttribute('aria-busy') === 'true') return;
+    if (pouch && pouch.getAttribute('aria-busy') === 'true') return;
+
+    // Prefer official base-pack batch open (#baseBatchButton, unlocked at Lv 20) for base:1
+    if (target.key === BASIC_PACK_KEY) {
+      const baseBatchBtn = document.getElementById('baseBatchButton');
+      if (visible(baseBatchBtn) && !baseBatchBtn.disabled) {
+        baseBatchBtn.click();
+        openPhase = 'batch-opening';
+        openActionAt = now;
+        const cnt = Number(save.packs && save.packs[BASIC_PACK_KEY]) || 0;
+        setStatus(cnt > 1 ? `正在基础包连抽（${cnt} 包）` : '正在基础包连抽');
+        return;
+      }
+    }
+
+    if (!visible(pouch)) return;
     pouch.click();
     openPhase = 'opening';
     openActionAt = now;
@@ -3732,6 +3985,9 @@
       html[data-bc-speed]:not([data-bc-speed="1"]) .card.reveal {
         animation-duration: calc(220ms / var(--bc-speed));
       }
+      html[data-bc-speed]:not([data-bc-speed="1"]) .card.batch-flip .card-body {
+        animation-duration: calc(160ms / var(--bc-speed));
+      }
       html[data-bc-speed]:not([data-bc-speed="1"]) .card[class*="reveal-"] {
         animation-duration: calc(500ms / var(--bc-speed));
       }
@@ -4489,13 +4745,18 @@
       { text: '稀有度', num: false },
       { text: '抽出数', num: true },
       { text: '实际概率', num: true },
-      { text: '期望参考', num: true },
+      {
+        text: '加权期望',
+        num: true,
+        title: '按每次开包时的卡包类型、玩家等级与保底动态加权计算的理论期望',
+      },
       { text: '占比', num: false },
     ];
     for (const h of headers) {
       const th = document.createElement('th');
       if (h.num) th.className = 'is-num';
       th.textContent = h.text;
+      if (h.title) th.title = h.title;
       headRow.appendChild(th);
     }
     thead.appendChild(headRow);
@@ -4553,7 +4814,8 @@
 
     const footNote = document.createElement('span');
     footNote.className = 'bc-muted-note';
-    footNote.textContent = '统计自动记录手动与自动开包，不含礼物兑换与经验宝箱领包。';
+    footNote.textContent =
+      '已按每抽时的卡包类型、玩家等级与保底动态计算期望（含无 N 高级包与黄金名人包 5% UR；普通黄金包等固定产出不计入波动），不含礼物与宝箱。';
 
     const confirmBox = document.createElement('div');
     confirmBox.className = 'bc-inline-confirm';
