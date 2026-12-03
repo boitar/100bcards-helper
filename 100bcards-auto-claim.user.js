@@ -2,7 +2,7 @@
 // @name         1000亿分之一 - 卡包助手（自动领包/开包/倍速/通知/统计/存档迁移）
 // @name:en      100B Cards Helper (Auto Claim/Open, 1x-8x Speed, Pull Alerts, Luck Stats & Save Migration)
 // @namespace    https://github.com/boitar/100bcards-helper
-// @version      1.2
+// @version      1.3
 // @description  独立控制自动领包与自动开包，支持 1x-8x 开包倍速与 SSR/UR 出货桌面通知，精确统计各稀有度概率与欧非评分，记录高稀抽出明细，并支持跨设备存档导出与安全导入迁移。
 // @description:en Independent auto-claim and auto-open toggles, 1x-8x pack opening speedup, SSR/UR desktop notifications, calibrated 0-100 luck index, high-rarity pull ledger, and safe cross-browser save migration for 100bcards.com.
 // @author       m1yuu
@@ -20,7 +20,8 @@
   // ============================================================================
   // 1. Constants & Storage Keys
   // ============================================================================
-  const SCRIPT_VERSION = '1.2';
+  const SCRIPT_VERSION = '1.3';
+  const LUCK_ALGO_VERSION = 1;
   const BASIC_PACK_KEY = 'base:1';
   const GAME_SAVE_KEY = 'human-archive-pixel-2';
   const GAME_LANG_KEY = 'archive-lang';
@@ -133,6 +134,26 @@
   const LUCK_ALPHA = 1.35;
   const LUCK_M0 = 8;
   const LUCK_K = 2.3;
+
+  // Per-pack-pool categories (1-to-1 with probability rules)
+  const PACK_BUCKETS = Object.freeze([
+    { key: 'ordinary', label: '普通包', hint: '随开包时等级动态缩放（基础/地区/年代/主题包）' },
+    { key: 'rare', label: '稀有/十连', hint: '保底 R 以上，无 N（稀有包/稀有国家包/超大稀有包）' },
+    { key: 'superRare', label: '超稀有', hint: '保底 SR 以上，无 N/R' },
+    { key: 'famous', label: '名人包', hint: '保底 R 以上，无 N（约 65% SSR / 1% UR）' },
+    { key: 'goldFamous', label: '黄金名人', hint: '保底 SSR，95% SSR / 5% UR' },
+    { key: 'gold', label: '黄金包', hint: '固定 100% SSR（无保底 UR 时不计入欧非波动）' },
+    { key: 'name', label: '前世/同名', hint: '固定权重池（前世回忆包/同名之缘包）' },
+  ]);
+  const PACK_BUCKET_KEYS = Object.freeze(PACK_BUCKETS.map(item => item.key));
+  const PACK_BUCKET_MAP = Object.freeze(
+    PACK_BUCKETS.reduce((acc, item) => {
+      acc[item.key] = item;
+      return acc;
+    }, Object.create(null))
+  );
+  const ORDINARY_BIN_KEY_RE = /^lv\d+p?$/;
+  const MAX_ORDINARY_BINS = 40;
 
   // Exact game probability tables
   const LEVEL_START = [40000, 10000, 400, 20, 1];
@@ -521,13 +542,142 @@
     return { score, z, nEff, tier: getLuckTierLabel(score) };
   }
 
+  function getPackBucketKey(packKind) {
+    const kind = String(packKind || 'base');
+    if (kind === 'gold') return 'gold';
+    if (kind === 'goldFamous') return 'goldFamous';
+    if (FAMOUS_PROBS[kind]) return 'famous';
+    if (kind === 'superRare') return 'superRare';
+    if (kind === 'rare' || kind === 'mega' || kind.endsWith('Rare')) return 'rare';
+    if (kind === 'past' || kind === 'namesake') return 'name';
+    return 'ordinary';
+  }
+
+  function getOrdinaryLevelBinKey(lv) {
+    const lvl = Math.max(1, Math.floor(Number(lv) || 1));
+    if (lvl <= 100) {
+      return `lv${Math.floor((lvl - 1) / 10) * 10 + 1}`;
+    }
+    if (lvl <= 200) return `lv${Math.floor(lvl / 25) * 25}`;
+    if (lvl <= 500) return `lv${Math.floor(lvl / 50) * 50}`;
+    if (lvl <= 1000) return `lv${Math.floor(lvl / 100) * 100}`;
+    return 'lv1000p';
+  }
+
+  function accumulateBinLuck(luckState, counts, expectedCounts, cards) {
+    if (!(cards > 0)) return;
+    const rawProbs = [0, 0, 0, 0, 0];
+    let sumP = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const p = Math.max(0, Number(expectedCounts[i]) || 0) / cards;
+      rawProbs[i] = p;
+      sumP += p;
+    }
+    if (!(sumP > 0)) return;
+    const probs = rawProbs.map(x => x / sumP);
+
+    const tail = [0, 0, 0, 0, 0];
+    let running = 0;
+    for (let i = 4; i >= 0; i -= 1) {
+      running += probs[i];
+      tail[i] = running;
+    }
+    const values = [0, 0, 0, 0, 0];
+    for (let i = 0; i < 5; i += 1) {
+      const s = clamp(tail[i], 1e-6, 1);
+      const negLn = -Math.log(s);
+      values[i] = negLn > 0 ? Math.pow(negLn, LUCK_ALPHA) : 0;
+    }
+    let mu = 0;
+    for (let i = 0; i < 5; i += 1) {
+      mu += probs[i] * values[i];
+    }
+    let variance = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const diff = values[i] - mu;
+      variance += probs[i] * diff * diff;
+    }
+    if (!(variance > 1e-12)) return;
+
+    for (let t = 0; t < 5; t += 1) {
+      const c = Number(counts[t]) || 0;
+      if (c > 0) {
+        luckState.sumDiff += c * (values[t] - mu);
+        luckState.sumVar += c * variance;
+        luckState.nEff += c;
+      }
+    }
+  }
+
+  function recomputeLuckFromBuckets(statsObj) {
+    if (!isPlainObject(statsObj) || !isPlainObject(statsObj.buckets)) return false;
+    let coveredCards = 0;
+    for (let i = 0; i < PACK_BUCKET_KEYS.length; i += 1) {
+      const b = statsObj.buckets[PACK_BUCKET_KEYS[i]];
+      if (b) coveredCards += Number(b.cards) || 0;
+    }
+    if (coveredCards <= 0) return false;
+
+    const totalLuck = { sumDiff: 0, sumVar: 0, nEff: 0 };
+    for (let i = 0; i < PACK_BUCKET_KEYS.length; i += 1) {
+      const key = PACK_BUCKET_KEYS[i];
+      const bucket = statsObj.buckets[key];
+      if (!bucket) continue;
+      const bLuck = { sumDiff: 0, sumVar: 0, nEff: 0 };
+      if (key === 'ordinary' && isPlainObject(statsObj.ordinaryBins)) {
+        const binKeys = Object.keys(statsObj.ordinaryBins);
+        let binCards = 0;
+        for (let k = 0; k < binKeys.length; k += 1) {
+          const bin = statsObj.ordinaryBins[binKeys[k]];
+          if (bin && bin.cards > 0) {
+            binCards += bin.cards;
+            accumulateBinLuck(bLuck, bin.counts, bin.expectedCounts, bin.cards);
+          }
+        }
+        if (binCards === 0 && bucket.cards > 0) {
+          accumulateBinLuck(bLuck, bucket.counts, bucket.expectedCounts, bucket.cards);
+        }
+      } else if (bucket.cards > 0) {
+        accumulateBinLuck(bLuck, bucket.counts, bucket.expectedCounts, bucket.cards);
+      }
+      bucket.luck = bLuck;
+      totalLuck.sumDiff += bLuck.sumDiff;
+      totalLuck.sumVar += bLuck.sumVar;
+      totalLuck.nEff += bLuck.nEff;
+    }
+    if (coveredCards === statsObj.totalCards) {
+      statsObj.luck = totalLuck;
+    }
+    statsObj.luckAlgoVersion = LUCK_ALGO_VERSION;
+    return true;
+  }
+
   // ============================================================================
   // 4. Stats State & Persistence
   // ============================================================================
+  function createEmptyBucket() {
+    return {
+      packs: 0,
+      cards: 0,
+      counts: [0, 0, 0, 0, 0],
+      expectedCounts: [0, 0, 0, 0, 0],
+      luck: { sumDiff: 0, sumVar: 0, nEff: 0 },
+    };
+  }
+
+  function createEmptyBuckets() {
+    const out = {};
+    for (let i = 0; i < PACK_BUCKET_KEYS.length; i += 1) {
+      out[PACK_BUCKET_KEYS[i]] = createEmptyBucket();
+    }
+    return out;
+  }
+
   function createEmptyStats() {
     const now = Date.now();
     return {
       version: 1,
+      luckAlgoVersion: LUCK_ALGO_VERSION,
       createdAt: now,
       updatedAt: now,
       totalPacks: 0,
@@ -535,9 +685,93 @@
       counts: [0, 0, 0, 0, 0],
       expectedCounts: [0, 0, 0, 0, 0],
       luck: { sumDiff: 0, sumVar: 0, nEff: 0 },
+      buckets: createEmptyBuckets(),
+      ordinaryBins: {},
       nextRecordSeq: 1,
       highRecords: [],
     };
+  }
+
+  function resetMetricsKeepHighRecords() {
+    const now = Date.now();
+    stats = {
+      version: 1,
+      luckAlgoVersion: LUCK_ALGO_VERSION,
+      createdAt: Number.isFinite(Number(stats.createdAt)) ? stats.createdAt : now,
+      updatedAt: now,
+      totalPacks: 0,
+      totalCards: 0,
+      counts: [0, 0, 0, 0, 0],
+      expectedCounts: [0, 0, 0, 0, 0],
+      luck: { sumDiff: 0, sumVar: 0, nEff: 0 },
+      buckets: createEmptyBuckets(),
+      ordinaryBins: {},
+      nextRecordSeq: Number.isInteger(stats.nextRecordSeq) && stats.nextRecordSeq > 0
+        ? stats.nextRecordSeq
+        : stats.highRecords.length + 1,
+      highRecords: Array.isArray(stats.highRecords) ? stats.highRecords : [],
+    };
+    statsPoolFilter = 'all';
+    saveStats();
+  }
+
+  function normalizeBucket(raw) {
+    if (!isPlainObject(raw)) return createEmptyBucket();
+    const counts =
+      Array.isArray(raw.counts) && raw.counts.length === 5
+        ? raw.counts.map(n => (Number.isFinite(Number(n)) && Number(n) >= 0 ? Math.floor(Number(n)) : 0))
+        : [0, 0, 0, 0, 0];
+    const expectedCounts =
+      Array.isArray(raw.expectedCounts) && raw.expectedCounts.length === 5
+        ? raw.expectedCounts.map(n => (Number.isFinite(Number(n)) && Number(n) >= 0 ? Number(n) : 0))
+        : [0, 0, 0, 0, 0];
+    const sumDiff = isPlainObject(raw.luck) && Number.isFinite(Number(raw.luck.sumDiff)) ? Number(raw.luck.sumDiff) : 0;
+    const sumVar =
+      isPlainObject(raw.luck) && Number.isFinite(Number(raw.luck.sumVar)) && Number(raw.luck.sumVar) >= 0
+        ? Number(raw.luck.sumVar)
+        : 0;
+    const nEff =
+      isPlainObject(raw.luck) && Number.isFinite(Number(raw.luck.nEff)) && Number(raw.luck.nEff) >= 0
+        ? Math.floor(Number(raw.luck.nEff))
+        : 0;
+    const packs = Number.isFinite(Number(raw.packs)) && Number(raw.packs) >= 0 ? Math.floor(Number(raw.packs)) : 0;
+    const cards = Number.isFinite(Number(raw.cards)) && Number(raw.cards) >= 0
+      ? Math.floor(Number(raw.cards))
+      : counts.reduce((a, b) => a + b, 0);
+    return {
+      packs,
+      cards,
+      counts,
+      expectedCounts,
+      luck: { sumDiff, sumVar, nEff },
+    };
+  }
+
+  function normalizeOrdinaryBins(raw) {
+    const out = {};
+    if (!isPlainObject(raw)) return out;
+    const keys = Object.keys(raw);
+    let kept = 0;
+    for (let i = 0; i < keys.length && kept < MAX_ORDINARY_BINS; i += 1) {
+      const k = keys[i];
+      if (!ORDINARY_BIN_KEY_RE.test(k)) continue;
+      const item = raw[k];
+      if (!isPlainObject(item)) continue;
+      if (!Array.isArray(item.counts) || item.counts.length !== 5) continue;
+      if (!Array.isArray(item.expectedCounts) || item.expectedCounts.length !== 5) continue;
+      const counts = item.counts.map(n => (Number.isFinite(Number(n)) && Number(n) >= 0 ? Math.floor(Number(n)) : 0));
+      const expectedCounts = item.expectedCounts.map(n =>
+        Number.isFinite(Number(n)) && Number(n) >= 0 ? Number(n) : 0
+      );
+      const cards =
+        Number.isFinite(Number(item.cards)) && Number(item.cards) >= 0
+          ? Math.floor(Number(item.cards))
+          : counts.reduce((a, b) => a + b, 0);
+      if (cards <= 0) continue;
+      out[k] = { cards, counts, expectedCounts };
+      kept += 1;
+    }
+    return out;
   }
 
   function normalizeHighRecord(raw, fallbackSeq) {
@@ -615,8 +849,24 @@
         ? raw.nextRecordSeq
         : maxSeq + 1;
 
-    return {
+    const buckets = createEmptyBuckets();
+    if (isPlainObject(raw.buckets)) {
+      for (let i = 0; i < PACK_BUCKET_KEYS.length; i += 1) {
+        const bKey = PACK_BUCKET_KEYS[i];
+        if (raw.buckets[bKey]) {
+          buckets[bKey] = normalizeBucket(raw.buckets[bKey]);
+        }
+      }
+    }
+    const ordinaryBins = normalizeOrdinaryBins(raw.ordinaryBins);
+    const algoVersion =
+      Number.isInteger(raw.luckAlgoVersion) && raw.luckAlgoVersion >= 1
+        ? raw.luckAlgoVersion
+        : 1;
+
+    const normalizedStats = {
       version: 1,
+      luckAlgoVersion: algoVersion,
       createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
       updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
       totalPacks,
@@ -624,9 +874,15 @@
       counts,
       expectedCounts,
       luck: { sumDiff, sumVar, nEff: Math.floor(nEff) },
+      buckets,
+      ordinaryBins,
       nextRecordSeq,
       highRecords,
     };
+    if (algoVersion !== LUCK_ALGO_VERSION) {
+      recomputeLuckFromBuckets(normalizedStats);
+    }
+    return normalizedStats;
   }
 
   function loadStats() {
@@ -744,9 +1000,10 @@
   // Modal UI state
   let modalOpen = false;
   let activeTab = 'stats'; // 'stats' | 'records' | 'migration'
+  let statsPoolFilter = 'all'; // 'all' | PACK_BUCKET_KEYS
   let recordFilter = 'all'; // 'all' | 'UR' | 'SSR'
   let recordSearch = '';
-  let resetConfirmOpen = false;
+  let resetConfirmMode = ''; // '' | 'metrics' | 'all'
   let exportIncludeScript = true;
   let pasteAreaOpen = false;
   let pasteDraftText = '';
@@ -1617,6 +1874,29 @@
 
     const nameOverrides = isPlainObject(nextSave.nameOverrides) ? nextSave.nameOverrides : null;
     const packName = getPackName(packKind);
+    const bucketKey = getPackBucketKey(packKind);
+    if (!isPlainObject(stats.buckets)) {
+      stats.buckets = createEmptyBuckets();
+    }
+    if (!stats.buckets[bucketKey]) {
+      stats.buckets[bucketKey] = createEmptyBucket();
+    }
+    const bucket = stats.buckets[bucketKey];
+    let ordBin = null;
+    if (bucketKey === 'ordinary') {
+      if (!isPlainObject(stats.ordinaryBins)) {
+        stats.ordinaryBins = {};
+      }
+      const binKey = getOrdinaryLevelBinKey(prevLv);
+      if (!stats.ordinaryBins[binKey]) {
+        stats.ordinaryBins[binKey] = {
+          cards: 0,
+          counts: [0, 0, 0, 0, 0],
+          expectedCounts: [0, 0, 0, 0, 0],
+        };
+      }
+      ordBin = stats.ordinaryBins[binKey];
+    }
     const nowTs = Date.now();
     let addedHigh = false;
 
@@ -1638,10 +1918,21 @@
 
       stats.totalCards += 1;
       stats.counts[card.tier] += 1;
+      bucket.cards += 1;
+      bucket.counts[card.tier] += 1;
+      if (ordBin) {
+        ordBin.cards += 1;
+        ordBin.counts[card.tier] += 1;
+      }
       for (let t = 0; t < 5; t += 1) {
         stats.expectedCounts[t] += probs[t];
+        bucket.expectedCounts[t] += probs[t];
+        if (ordBin) {
+          ordBin.expectedCounts[t] += probs[t];
+        }
       }
       accumulateLuck(stats.luck, probs, card.tier);
+      accumulateLuck(bucket.luck, probs, card.tier);
 
       const isDup = Boolean(card.key && prevKeySet.has(card.key));
       if (card.key) prevKeySet.add(card.key);
@@ -1712,6 +2003,8 @@
     }
 
     stats.totalPacks += 1;
+    bucket.packs += 1;
+    stats.luckAlgoVersion = LUCK_ALGO_VERSION;
     stats.updatedAt = nowTs;
     saveStats();
 
@@ -3268,7 +3561,7 @@
         flex-direction: column;
         width: 100%;
         max-width: 640px;
-        max-height: 82vh;
+        max-height: 86vh;
         background: linear-gradient(180deg, #ffffff, #f6f3ec);
         border: 1px solid #e1d6c2;
         border-radius: 16px;
@@ -3579,16 +3872,75 @@
       #bc-modal-overlay .bc-bar-SSR { background: #d4961f; }
       #bc-modal-overlay .bc-bar-UR { background: #d6338a; }
 
+      /* Stats Pool Filter Strip */
+      #bc-modal-overlay .bc-pool-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      #bc-modal-overlay .bc-pool-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      #bc-modal-overlay .bc-pool-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 28px;
+        padding: 0 10px;
+        border: 1px solid #e1d6c2;
+        border-radius: 999px;
+        background: #f3ede1;
+        color: #5c5263;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background-color 140ms var(--bc-ease), border-color 140ms var(--bc-ease), color 140ms var(--bc-ease);
+      }
+      #bc-modal-overlay .bc-pool-pill:hover {
+        background: #ebe2d0;
+        color: var(--bc-ink);
+      }
+      #bc-modal-overlay .bc-pool-pill[aria-pressed="true"] {
+        background: #ffffff;
+        border-color: #c99b42;
+        color: var(--bc-ink);
+        font-weight: 600;
+        box-shadow: 0 1px 3px rgba(34, 27, 37, 0.08);
+      }
+      #bc-modal-overlay .bc-pool-count {
+        font-size: 11px;
+        color: #7b7384;
+      }
+      #bc-modal-overlay .bc-pool-pill[aria-pressed="true"] .bc-pool-count {
+        color: #8a5a1c;
+      }
+      #bc-modal-overlay .bc-pool-hint {
+        margin: 0;
+        font-size: 11px;
+        color: var(--bc-dim);
+      }
+      #bc-modal-overlay .bc-tier-na {
+        color: #a198a8;
+      }
+
       /* Stats Footer & Inline 2-step Confirm */
       #bc-modal-overlay .bc-stats-footer {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-top: 4px;
+      }
+      #bc-modal-overlay .bc-stats-footer-row {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
         flex-wrap: wrap;
-        padding-top: 4px;
       }
       #bc-modal-overlay .bc-muted-note {
+        flex: 1 1 260px;
         font-size: 11px;
         color: var(--bc-dim);
       }
@@ -3596,6 +3948,40 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
+        flex-wrap: wrap;
+      }
+      #bc-modal-overlay .bc-confirm-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 10px 12px;
+        border: 1px solid #dfc896;
+        border-radius: 10px;
+        background: #fbf4e4;
+      }
+      #bc-modal-overlay .bc-confirm-banner.is-danger {
+        border-color: #e4bdb8;
+        background: #fdf2f0;
+      }
+      #bc-modal-overlay .bc-confirm-text {
+        flex: 1 1 260px;
+        margin: 0;
+        font-size: 12px;
+        color: #4a4050;
+      }
+      #bc-modal-overlay .bc-confirm-banner.is-danger .bc-confirm-text {
+        color: #7c2d28;
+      }
+      #bc-modal-overlay .bc-btn-quiet-danger {
+        border-color: #e2c5c0;
+        background: #fcf6f5;
+        color: #8f3834;
+      }
+      #bc-modal-overlay .bc-btn-quiet-danger:hover {
+        background: #f8e8e5;
+        border-color: #d6a49d;
       }
 
       /* Buttons inside Modal */
@@ -4543,7 +4929,7 @@
         const nextTab = btn.dataset.tab;
         if (!nextTab || nextTab === activeTab) return;
         activeTab = nextTab;
-        resetConfirmOpen = false;
+        resetConfirmMode = '';
         updateModalTabLabels();
         renderModalBody();
       });
@@ -4556,7 +4942,7 @@
     const overlay = ensureModal();
     if (tab) activeTab = tab;
     modalOpen = true;
-    resetConfirmOpen = false;
+    resetConfirmMode = '';
     exportFeedback = '';
     overlay.classList.add('is-open');
     updateModalTabLabels();
@@ -4566,7 +4952,7 @@
   function closeModal() {
     if (importLock) return;
     modalOpen = false;
-    resetConfirmOpen = false;
+    resetConfirmMode = '';
     const overlay = document.getElementById('bc-modal-overlay');
     if (overlay) overlay.classList.remove('is-open');
   }
@@ -4606,7 +4992,92 @@
     const wrap = document.createElement('div');
     wrap.className = 'bc-stack';
 
-    const luck = evaluateLuck(stats.luck);
+    const buckets = isPlainObject(stats.buckets) ? stats.buckets : createEmptyBuckets();
+    const activeBuckets = PACK_BUCKETS.filter(
+      item => buckets[item.key] && Number(buckets[item.key].cards) > 0
+    );
+    const coveredCards = activeBuckets.reduce((sum, item) => sum + (Number(buckets[item.key].cards) || 0), 0);
+
+    if (
+      statsPoolFilter !== 'all' &&
+      (!buckets[statsPoolFilter] || !(Number(buckets[statsPoolFilter].cards) > 0))
+    ) {
+      statsPoolFilter = 'all';
+    }
+
+    const isPoolView = statsPoolFilter !== 'all';
+    const activePoolMeta = isPoolView ? PACK_BUCKET_MAP[statsPoolFilter] : null;
+    const activePool = isPoolView ? buckets[statsPoolFilter] : null;
+
+    const viewPacks = isPoolView ? activePool.packs : stats.totalPacks;
+    const viewCards = isPoolView ? activePool.cards : stats.totalCards;
+    const viewCounts = isPoolView ? activePool.counts : stats.counts;
+    const viewExpected = isPoolView ? activePool.expectedCounts : stats.expectedCounts;
+    const viewLuckState = isPoolView ? activePool.luck : stats.luck;
+    const luck = evaluateLuck(viewLuckState);
+
+    // 0. Per-Pack-Pool Filter Strip
+    if (activeBuckets.length > 0 || stats.totalCards > 0) {
+      const poolWrap = document.createElement('div');
+      poolWrap.className = 'bc-pool-wrap';
+
+      if (activeBuckets.length > 0) {
+        const poolBar = document.createElement('div');
+        poolBar.className = 'bc-pool-bar';
+        poolBar.setAttribute('role', 'group');
+        poolBar.setAttribute('aria-label', '按卡包池筛选统计');
+
+        const poolChoices = [
+          { key: 'all', label: '全部卡池', count: stats.totalCards, title: '全部已记录卡包汇总' },
+          ...activeBuckets.map(item => ({
+            key: item.key,
+            label: item.label,
+            count: buckets[item.key].cards,
+            title: item.hint,
+          })),
+        ];
+
+        for (const choice of poolChoices) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'bc-pool-pill';
+          btn.setAttribute('aria-pressed', String(statsPoolFilter === choice.key));
+          btn.title = choice.title;
+          const lbl = document.createElement('span');
+          lbl.textContent = choice.label;
+          const cnt = document.createElement('span');
+          cnt.className = 'bc-pool-count';
+          cnt.textContent = String(choice.count);
+          btn.append(lbl, cnt);
+          btn.addEventListener('click', () => {
+            if (statsPoolFilter === choice.key) return;
+            statsPoolFilter = choice.key;
+            renderStatsTab(container);
+          });
+          poolBar.appendChild(btn);
+        }
+        poolWrap.appendChild(poolBar);
+      }
+
+      if (isPoolView && activePoolMeta) {
+        const hint = document.createElement('p');
+        hint.className = 'bc-pool-hint';
+        hint.textContent = `${activePoolMeta.label}规则：${activePoolMeta.hint}`;
+        poolWrap.appendChild(hint);
+      } else if (stats.totalCards > 0 && coveredCards < stats.totalCards) {
+        const hint = document.createElement('p');
+        hint.className = 'bc-pool-hint';
+        hint.textContent =
+          coveredCards === 0
+            ? '分卡池明细自 v1.3 起自动记录；可点下方「重置评分统计」保留高稀记录并重新统计。'
+            : `分卡池明细自 v1.3 起累计（当前覆盖 ${coveredCards} / ${stats.totalCards} 张），重置评分统计后可对齐全部口径。`;
+        poolWrap.appendChild(hint);
+      }
+
+      if (poolWrap.childNodes.length > 0) {
+        wrap.appendChild(poolWrap);
+      }
+    }
 
     // 1. Hero Luck Card
     const hero = document.createElement('div');
@@ -4617,7 +5088,7 @@
 
     const kicker = document.createElement('span');
     kicker.className = 'bc-luck-kicker';
-    kicker.textContent = '综合欧非指数';
+    kicker.textContent = isPoolView && activePoolMeta ? `${activePoolMeta.label} · 欧非指数` : '综合欧非指数';
 
     const numRow = document.createElement('div');
     numRow.className = 'bc-luck-number-row';
@@ -4671,8 +5142,10 @@
     note.className = 'bc-luck-note';
     if (luck.nEff === 0) {
       note.textContent =
-        stats.totalCards > 0
-          ? '当前仅含保底或零方差抽卡，开启普通/稀有/名人包后自动生成欧非评分。'
+        viewCards > 0
+          ? isPoolView && statsPoolFilter === 'gold'
+            ? '普通黄金包固定产出 100% SSR（无保底 UR 加成时方差为 0），不计入欧非波动。'
+            : '当前仅含保底或零方差抽卡，开启普通/稀有/名人包后自动生成欧非评分。'
           : '开启卡包后自动按卡包类型、当前等级与保底状态精确计算欧非评分。';
     } else {
       const sign = luck.z >= 0 ? '+' : '';
@@ -4691,26 +5164,26 @@
     const kpiGrid = document.createElement('div');
     kpiGrid.className = 'bc-kpi-grid';
 
-    const total = stats.totalCards;
-    const ssrActual = total > 0 ? stats.counts[3] / total : 0;
-    const ssrExp = total > 0 ? stats.expectedCounts[3] / total : 0;
-    const urActual = total > 0 ? stats.counts[4] / total : 0;
-    const urExp = total > 0 ? stats.expectedCounts[4] / total : 0;
+    const total = viewCards;
+    const ssrActual = total > 0 ? viewCounts[3] / total : 0;
+    const ssrExp = total > 0 ? viewExpected[3] / total : 0;
+    const urActual = total > 0 ? viewCounts[4] / total : 0;
+    const urExp = total > 0 ? viewExpected[4] / total : 0;
 
     const kpis = [
       {
-        label: '统计抽卡数',
+        label: isPoolView && activePoolMeta ? `${activePoolMeta.label}抽数` : '统计抽卡数',
         value: `${total} 张`,
-        sub: `共 ${stats.totalPacks} 包`,
+        sub: `共 ${viewPacks} 包`,
       },
       {
         label: 'SSR 抽出',
-        value: `${stats.counts[3]} 张`,
+        value: `${viewCounts[3]} 张`,
         sub: `实际 ${formatPct(ssrActual)} · 期望 ${formatPct(ssrExp)}`,
       },
       {
         label: 'UR 抽出',
-        value: `${stats.counts[4]} 张`,
+        value: `${viewCounts[4]} 张`,
         sub: `实际 ${formatPct(urActual)} · 期望 ${formatPct(urExp)}`,
       },
     ];
@@ -4746,7 +5219,7 @@
       { text: '抽出数', num: true },
       { text: '实际概率', num: true },
       {
-        text: '加权期望',
+        text: isPoolView ? '池内期望' : '加权期望',
         num: true,
         title: '按每次开包时的卡包类型、玩家等级与保底动态加权计算的理论期望',
       },
@@ -4773,20 +5246,22 @@
       chip.title = RARITY_LABELS[i];
       tdChip.appendChild(chip);
 
-      const tdCount = document.createElement('td');
-      tdCount.className = 'is-num';
-      tdCount.textContent = String(stats.counts[i]);
+      const tierNotInPool = isPoolView && total > 0 && viewExpected[i] === 0 && viewCounts[i] === 0;
 
-      const actualRate = total > 0 ? stats.counts[i] / total : 0;
-      const expRate = total > 0 ? stats.expectedCounts[i] / total : 0;
+      const tdCount = document.createElement('td');
+      tdCount.className = tierNotInPool ? 'is-num bc-tier-na' : 'is-num';
+      tdCount.textContent = tierNotInPool ? '—' : String(viewCounts[i]);
+
+      const actualRate = total > 0 ? viewCounts[i] / total : 0;
+      const expRate = total > 0 ? viewExpected[i] / total : 0;
 
       const tdActual = document.createElement('td');
-      tdActual.className = 'is-num';
-      tdActual.textContent = formatPct(actualRate);
+      tdActual.className = tierNotInPool ? 'is-num bc-tier-na' : 'is-num';
+      tdActual.textContent = tierNotInPool ? '不出' : formatPct(actualRate);
 
       const tdExp = document.createElement('td');
-      tdExp.className = 'is-num';
-      tdExp.textContent = formatPct(expRate);
+      tdExp.className = tierNotInPool ? 'is-num bc-tier-na' : 'is-num';
+      tdExp.textContent = tierNotInPool ? '0.00%' : formatPct(expRate);
 
       const tdBar = document.createElement('td');
       tdBar.className = 'bc-bar-cell';
@@ -4795,7 +5270,7 @@
       const barFill = document.createElement('div');
       barFill.className = `bc-bar-fill bc-bar-${RARITY_KEYS[i]}`;
       barFill.style.width = `${clamp(actualRate * 100, 0, 100)}%`;
-      if (stats.counts[i] > 0) {
+      if (viewCounts[i] > 0) {
         barFill.style.minWidth = '6px';
       }
       barTrack.appendChild(barFill);
@@ -4808,52 +5283,96 @@
     tableCard.appendChild(table);
     wrap.appendChild(tableCard);
 
-    // 4. Footer with inline 2-step reset confirm
+    // 4. Footer with split inline 2-step reset confirm (Keep SSR/UR vs Full Clear)
     const footer = document.createElement('div');
     footer.className = 'bc-stats-footer';
+
+    const footerRow = document.createElement('div');
+    footerRow.className = 'bc-stats-footer-row';
 
     const footNote = document.createElement('span');
     footNote.className = 'bc-muted-note';
     footNote.textContent =
       '已按每抽时的卡包类型、玩家等级与保底动态计算期望（含无 N 高级包与黄金名人包 5% UR；普通黄金包等固定产出不计入波动），不含礼物与宝箱。';
 
-    const confirmBox = document.createElement('div');
-    confirmBox.className = 'bc-inline-confirm';
-    if (!resetConfirmOpen) {
-      const clearBtn = document.createElement('button');
-      clearBtn.type = 'button';
-      clearBtn.className = 'bc-btn bc-btn-sm';
-      clearBtn.textContent = '清空统计';
-      clearBtn.addEventListener('click', () => {
-        resetConfirmOpen = true;
+    const actionBox = document.createElement('div');
+    actionBox.className = 'bc-inline-confirm';
+    if (!resetConfirmMode) {
+      const resetMetricsBtn = document.createElement('button');
+      resetMetricsBtn.type = 'button';
+      resetMetricsBtn.className = 'bc-btn bc-btn-sm bc-reset-metrics-btn';
+      resetMetricsBtn.textContent = '重置评分统计';
+      resetMetricsBtn.title = '归零抽数、概率、分卡池统计与欧非分，保留全部 SSR/UR 高稀记录';
+      resetMetricsBtn.addEventListener('click', () => {
+        resetConfirmMode = 'metrics';
         renderStatsTab(container);
+        container.scrollTop = container.scrollHeight;
       });
-      confirmBox.appendChild(clearBtn);
-    } else {
+
+      const clearAllBtn = document.createElement('button');
+      clearAllBtn.type = 'button';
+      clearAllBtn.className = 'bc-btn bc-btn-sm bc-btn-quiet-danger bc-clear-all-btn';
+      clearAllBtn.textContent = '全部清空';
+      clearAllBtn.title = '清空全部统计数据及 SSR/UR 高稀记录';
+      clearAllBtn.addEventListener('click', () => {
+        resetConfirmMode = 'all';
+        renderStatsTab(container);
+        container.scrollTop = container.scrollHeight;
+      });
+
+      actionBox.append(resetMetricsBtn, clearAllBtn);
+    }
+
+    footerRow.append(footNote, actionBox);
+    footer.appendChild(footerRow);
+
+    if (resetConfirmMode === 'metrics' || resetConfirmMode === 'all') {
+      const isAll = resetConfirmMode === 'all';
+      const banner = document.createElement('div');
+      banner.className = isAll ? 'bc-confirm-banner is-danger' : 'bc-confirm-banner';
+
+      const msg = document.createElement('p');
+      msg.className = 'bc-confirm-text';
+      const recCount = stats.highRecords.length;
+      msg.textContent = isAll
+        ? `确认清空全部统计数据与 ${recCount} 条 SSR/UR 高稀记录？此操作无法撤销。`
+        : `将归零抽数、各卡池概率与欧非评分，并完整保留 ${recCount} 条 SSR/UR 高稀记录。`;
+
+      const btns = document.createElement('div');
+      btns.className = 'bc-inline-confirm';
+
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
       cancelBtn.className = 'bc-btn bc-btn-sm';
       cancelBtn.textContent = '取消';
       cancelBtn.addEventListener('click', () => {
-        resetConfirmOpen = false;
+        resetConfirmMode = '';
         renderStatsTab(container);
       });
+
       const confirmBtn = document.createElement('button');
       confirmBtn.type = 'button';
-      confirmBtn.className = 'bc-btn bc-btn-sm bc-btn-danger';
-      confirmBtn.textContent = '确认清空';
+      confirmBtn.className = isAll ? 'bc-btn bc-btn-sm bc-btn-danger' : 'bc-btn bc-btn-sm bc-btn-primary';
+      confirmBtn.textContent = isAll ? '确认全部清空' : '确认重置评分';
       confirmBtn.addEventListener('click', () => {
-        stats = createEmptyStats();
-        saveStats();
-        resetConfirmOpen = false;
+        if (isAll) {
+          stats = createEmptyStats();
+          statsPoolFilter = 'all';
+          saveStats();
+        } else {
+          resetMetricsKeepHighRecords();
+        }
+        resetConfirmMode = '';
         updateWidgetUI();
         updateModalTabLabels();
         renderStatsTab(container);
       });
-      confirmBox.append(cancelBtn, confirmBtn);
+
+      btns.append(cancelBtn, confirmBtn);
+      banner.append(msg, btns);
+      footer.appendChild(banner);
     }
 
-    footer.append(footNote, confirmBox);
     wrap.appendChild(footer);
 
     container.replaceChildren(wrap);
